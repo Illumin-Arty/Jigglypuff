@@ -375,13 +375,16 @@ async def respond(
     content: str | None = None,
     *,
     embed: discord.Embed | None = None,
+    view: discord.ui.View | None = None,
     ephemeral: bool = False,
 ) -> None:
     """Reply whether or not the interaction has already been deferred."""
     if interaction.response.is_done():
-        await interaction.followup.send(content, embed=embed, ephemeral=ephemeral)
+        await interaction.followup.send(content, embed=embed, view=view, ephemeral=ephemeral)
     else:
-        await interaction.response.send_message(content, embed=embed, ephemeral=ephemeral)
+        await interaction.response.send_message(
+            content, embed=embed, view=view, ephemeral=ephemeral
+        )
 
 
 def track_link(track: Track) -> str:
@@ -523,10 +526,12 @@ class GuildPlayer:
         self.voice_client = voice_client
         self.text_channel = text_channel
         self.queue: collections.deque[Track] = collections.deque()
+        self.history: collections.deque[Track] = collections.deque(maxlen=50)
         self.current: Track | None = None
         self._lock = asyncio.Lock()
         self._stopped = False
         self._skip_notices = 0
+        self._pending: Track | None = None
 
     @property
     def stopped(self) -> bool:
@@ -544,8 +549,17 @@ class GuildPlayer:
             return await self._play_next_locked(announce=announce)
 
     async def _play_next_locked(self, *, announce: bool) -> Track | None:
-        while self.queue and not self._stopped and self.voice_client.is_connected():
-            track = self.queue.popleft()
+        while not self._stopped and self.voice_client.is_connected():
+            if self._pending is not None:
+                track = self._pending
+                self._pending = None
+                record_history = False
+            elif self.queue:
+                track = self.queue.popleft()
+                record_history = True
+            else:
+                break
+
             try:
                 stream_url, headers = await RESOLVER.resolve_stream(track)
             except Exception:
@@ -582,6 +596,9 @@ class GuildPlayer:
                 )
                 continue
 
+            if record_history and self.current is not None:
+                self.history.append(self.current)
+
             self.current = track
             self._skip_notices = 0
             if announce:
@@ -607,12 +624,32 @@ class GuildPlayer:
 
     async def _on_finished(self) -> None:
         async with self._lock:
-            self.current = None
             if self._stopped or not self.voice_client.is_connected():
+                self.current = None
                 return
             if self.voice_client.is_playing() or self.voice_client.is_paused():
                 return
             await self._play_next_locked(announce=True)
+
+    async def previous(self) -> bool:
+        async with self._lock:
+            if self._stopped or not self.voice_client.is_connected():
+                return False
+            if not self.history or self._pending is not None:
+                return False
+
+            previous_track = self.history.pop()
+            if self.current is not None:
+                # Keep the current track next in line so "Next" can return to it.
+                self.queue.appendleft(self.current)
+
+            self._pending = previous_track
+
+            if self.voice_client.is_playing() or self.voice_client.is_paused():
+                self.voice_client.stop()
+            else:
+                await self._play_next_locked(announce=True)
+            return True
 
     def skip(self) -> bool:
         if not (self.voice_client.is_playing() or self.voice_client.is_paused()):
@@ -635,6 +672,8 @@ class GuildPlayer:
     def stop(self) -> None:
         self._stopped = True
         self.queue.clear()
+        self.history.clear()
+        self._pending = None
         self.current = None
         try:
             if self.voice_client.is_playing() or self.voice_client.is_paused():
@@ -646,7 +685,10 @@ class GuildPlayer:
         if self.text_channel is None:
             return
         try:
-            await self.text_channel.send(embed=now_playing_embed(track, len(self.queue)))
+            await self.text_channel.send(
+                embed=now_playing_embed(track, len(self.queue)),
+                view=PlayerControls(self),
+            )
         except discord.HTTPException:
             logger.warning("Could not announce track in %s", self.text_channel)
 
@@ -664,6 +706,123 @@ class GuildPlayer:
             return
         self._skip_notices += 1
         await self._notify(message)
+
+
+class PlayerControls(discord.ui.View):
+    """Buttons attached to now-playing messages for quick playback control."""
+
+    def __init__(self, player: GuildPlayer) -> None:
+        # Long, non-persistent timeout: keeps controls usable for a whole
+        # session without accumulating permanent views across restarts.
+        super().__init__(timeout=86400)
+        self.player = player
+        self._sync_play_pause()
+
+    def _sync_play_pause(self) -> None:
+        paused = self.player.voice_client.is_paused()
+        self.play_pause.label = "Resume" if paused else "Pause"
+        self.play_pause.emoji = "\u25b6\ufe0f" if paused else "\u23f8\ufe0f"
+        self.play_pause.style = (
+            discord.ButtonStyle.success if paused else discord.ButtonStyle.primary
+        )
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "These controls only work in a server.", ephemeral=True
+            )
+            return False
+
+        voice_client = interaction.guild.voice_client
+        if voice_client is None or not voice_client.is_connected():
+            await interaction.response.send_message(
+                "I'm not connected to a voice channel.", ephemeral=True
+            )
+            return False
+
+        if self.player.voice_client is not voice_client:
+            await interaction.response.send_message(
+                "These controls are stale. Use /play again.", ephemeral=True
+            )
+            return False
+
+        member = interaction.user
+        if (
+            isinstance(member, discord.Member)
+            and member.voice is not None
+            and member.voice.channel is not None
+            and member.voice.channel != voice_client.channel
+        ):
+            await interaction.response.send_message(
+                f"Join {voice_client.channel.mention} to control playback.",
+                ephemeral=True,
+            )
+            return False
+
+        return True
+
+    @discord.ui.button(
+        label="Previous",
+        emoji="\u23ee\ufe0f",
+        style=discord.ButtonStyle.secondary,
+        custom_id="venom:previous",
+    )
+    async def previous_track(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if not await self.player.previous():
+            await interaction.response.send_message(
+                "There is no previous track.", ephemeral=True
+            )
+            return
+        self._sync_play_pause()
+        await interaction.response.edit_message(view=self)
+
+    @discord.ui.button(
+        label="Pause",
+        emoji="\u23f8\ufe0f",
+        style=discord.ButtonStyle.primary,
+        custom_id="venom:play_pause",
+    )
+    async def play_pause(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if self.player.voice_client.is_paused():
+            if not self.player.resume():
+                await interaction.response.send_message(
+                    "Nothing is playing right now.", ephemeral=True
+                )
+                return
+        elif not self.player.pause():
+            await interaction.response.send_message(
+                "Nothing is playing right now.", ephemeral=True
+            )
+            return
+
+        self._sync_play_pause()
+        await interaction.response.edit_message(view=self)
+
+    @discord.ui.button(
+        label="Next",
+        emoji="\u23ed\ufe0f",
+        style=discord.ButtonStyle.secondary,
+        custom_id="venom:next",
+    )
+    async def next_track(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if not self.player.skip():
+            await interaction.response.send_message(
+                "Nothing is playing right now.", ephemeral=True
+            )
+            return
+        await interaction.response.edit_message(view=self)
 
 
 def get_or_create_player(
@@ -787,7 +946,11 @@ async def _handle_play(
         return
 
     if started is not None:
-        await respond(interaction, embed=now_playing_embed(started, len(player.queue)))
+        await respond(
+            interaction,
+            embed=now_playing_embed(started, len(player.queue)),
+            view=PlayerControls(player),
+        )
     else:
         await respond(
             interaction,
@@ -852,7 +1015,7 @@ async def queue_command(interaction: discord.Interaction):
         await respond(interaction, "The queue is empty.", ephemeral=True)
         return
 
-    await respond(interaction, embed=queue_embed(player))
+    await respond(interaction, embed=queue_embed(player), view=PlayerControls(player))
 
 
 @tree.command(name="nowplaying", description="Show the currently playing track")
@@ -867,7 +1030,11 @@ async def nowplaying(interaction: discord.Interaction):
         await respond(interaction, "Nothing is playing right now.", ephemeral=True)
         return
 
-    await respond(interaction, embed=now_playing_embed(player.current, len(player.queue)))
+    await respond(
+        interaction,
+        embed=now_playing_embed(player.current, len(player.queue)),
+        view=PlayerControls(player),
+    )
 
 
 @tree.command(name="pause", description="Pause the current track")
