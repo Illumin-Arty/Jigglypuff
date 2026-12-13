@@ -528,10 +528,14 @@ class GuildPlayer:
         self.queue: collections.deque[Track] = collections.deque()
         self.history: collections.deque[Track] = collections.deque(maxlen=50)
         self.current: Track | None = None
+        self.loop_playlist: list[Track] = []
+        self.loop_mode = "off"  # "off" | "playlist" | "song"
+        self._loop_ids: set[int] = set()
         self._lock = asyncio.Lock()
         self._stopped = False
         self._skip_notices = 0
         self._pending: Track | None = None
+        self._force_advance = False
 
     @property
     def stopped(self) -> bool:
@@ -598,6 +602,12 @@ class GuildPlayer:
 
             if record_history and self.current is not None:
                 self.history.append(self.current)
+            if record_history and id(track) not in self._loop_ids:
+                # Remember every queued track so "Loop: All" can replay the
+                # whole playlist. Identity-based dedupe keeps repeated refills
+                # from growing the pool while still allowing genuine duplicates.
+                self._loop_ids.add(id(track))
+                self.loop_playlist.append(track)
 
             self.current = track
             self._skip_notices = 0
@@ -629,6 +639,32 @@ class GuildPlayer:
                 return
             if self.voice_client.is_playing() or self.voice_client.is_paused():
                 return
+
+            # A Previous press queued the track to play next.
+            if self._pending is not None:
+                await self._play_next_locked(announce=True)
+                return
+
+            # Loop the current song unless Next/Previous asked to move on.
+            if (
+                self.loop_mode == "song"
+                and self.current is not None
+                and not self._force_advance
+            ):
+                self._pending = self.current
+                await self._play_next_locked(announce=True)
+                return
+
+            self._force_advance = False
+
+            # Loop the whole playlist once the queue runs out.
+            if (
+                not self.queue
+                and self.loop_mode == "playlist"
+                and self.loop_playlist
+            ):
+                self.queue.extend(self.loop_playlist)
+
             await self._play_next_locked(announce=True)
 
     async def previous(self) -> bool:
@@ -654,6 +690,8 @@ class GuildPlayer:
     def skip(self) -> bool:
         if not (self.voice_client.is_playing() or self.voice_client.is_paused()):
             return False
+        # Next / Previous override "Loop: One" for this transition.
+        self._force_advance = True
         self.voice_client.stop()
         return True
 
@@ -669,11 +707,24 @@ class GuildPlayer:
         self.voice_client.resume()
         return True
 
+    def cycle_loop(self) -> str:
+        """Advance the loop mode: off -> playlist -> song -> off."""
+        self.loop_mode = {
+            "off": "playlist",
+            "playlist": "song",
+            "song": "off",
+        }[self.loop_mode]
+        return self.loop_mode
+
     def stop(self) -> None:
         self._stopped = True
         self.queue.clear()
         self.history.clear()
+        self.loop_playlist.clear()
+        self._loop_ids.clear()
+        self.loop_mode = "off"
         self._pending = None
+        self._force_advance = False
         self.current = None
         try:
             if self.voice_client.is_playing() or self.voice_client.is_paused():
@@ -716,7 +767,7 @@ class PlayerControls(discord.ui.View):
         # session without accumulating permanent views across restarts.
         super().__init__(timeout=86400)
         self.player = player
-        self._sync_play_pause()
+        self._sync_controls()
 
     def _sync_play_pause(self) -> None:
         paused = self.player.voice_client.is_paused()
@@ -725,6 +776,29 @@ class PlayerControls(discord.ui.View):
         self.play_pause.style = (
             discord.ButtonStyle.success if paused else discord.ButtonStyle.primary
         )
+
+    def _sync_controls(self) -> None:
+        self._sync_play_pause()
+
+        # Stop and Loop only make sense while a track is active. Paused counts
+        # as active; a stopped player or an empty player does not.
+        active = self.player.current is not None and not self.player.stopped
+        self.stop_playback.disabled = not active
+        self.toggle_loop.disabled = not active
+
+        mode = self.player.loop_mode
+        if mode == "playlist":
+            self.toggle_loop.label = "Loop: All"
+            self.toggle_loop.emoji = "\U0001f501"
+            self.toggle_loop.style = discord.ButtonStyle.success
+        elif mode == "song":
+            self.toggle_loop.label = "Loop: One"
+            self.toggle_loop.emoji = "\U0001f502"
+            self.toggle_loop.style = discord.ButtonStyle.success
+        else:
+            self.toggle_loop.label = "Loop"
+            self.toggle_loop.emoji = "\U0001f501"
+            self.toggle_loop.style = discord.ButtonStyle.secondary
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.guild is None:
@@ -777,7 +851,7 @@ class PlayerControls(discord.ui.View):
                 "There is no previous track.", ephemeral=True
             )
             return
-        self._sync_play_pause()
+        self._sync_controls()
         await interaction.response.edit_message(view=self)
 
     @discord.ui.button(
@@ -803,7 +877,7 @@ class PlayerControls(discord.ui.View):
             )
             return
 
-        self._sync_play_pause()
+        self._sync_controls()
         await interaction.response.edit_message(view=self)
 
     @discord.ui.button(
@@ -822,6 +896,51 @@ class PlayerControls(discord.ui.View):
                 "Nothing is playing right now.", ephemeral=True
             )
             return
+        self._sync_controls()
+        await interaction.response.edit_message(view=self)
+
+    @discord.ui.button(
+        label="Stop",
+        emoji="\u23f9\ufe0f",
+        style=discord.ButtonStyle.danger,
+        custom_id="venom:stop",
+    )
+    async def stop_playback(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if self.player.current is None or self.player.stopped:
+            await interaction.response.send_message(
+                "Nothing is playing right now.", ephemeral=True
+            )
+            return
+
+        self.player.stop()
+        # Nothing is playing anymore, so grey out the whole control row.
+        for child in self.children:
+            child.disabled = True
+        await interaction.response.edit_message(view=self)
+
+    @discord.ui.button(
+        label="Loop",
+        emoji="\U0001f501",
+        style=discord.ButtonStyle.secondary,
+        custom_id="venom:loop",
+    )
+    async def toggle_loop(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if self.player.current is None or self.player.stopped:
+            await interaction.response.send_message(
+                "Nothing is playing right now.", ephemeral=True
+            )
+            return
+
+        self.player.cycle_loop()
+        self._sync_controls()
         await interaction.response.edit_message(view=self)
 
 

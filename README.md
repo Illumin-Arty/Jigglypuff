@@ -40,7 +40,7 @@ flowchart TB
         P["parse_youtube_link<br/>video / playlist"]
         R["YouTubeResolver<br/>yt-dlp metadata + audio URL"]
         Q["GuildPlayer<br/>queue + current track"]
-        B["PlayerControls<br/>Previous · Pause/Play · Next"]
+        B["PlayerControls<br/>Previous · Pause/Play · Next · Stop · Loop"]
         F["FFmpegPCMAudio"]
         ERR["Global Error Handler<br/>tree.error"]
         CFG[".env<br/>token · FFMPEG_PATH"]
@@ -77,7 +77,7 @@ flowchart TB
 | `parse_youtube_link` | Detects video and playlist links across YouTube / YouTube Music URL forms. |
 | `YouTubeResolver` | Uses `yt-dlp` to read video, playlist, and search metadata, then resolves the direct audio URL for each track. |
 | `GuildPlayer` | Owns the per-server queue, current track, playback history, auto-advance, pause/resume/skip. |
-| `PlayerControls` | Buttons (Previous / Pause-Play / Next) attached to now-playing messages; drives the guild player. |
+| `PlayerControls` | Buttons (Previous / Pause-Play / Next / Stop / Loop) attached to now-playing messages; drives the guild player and loop mode. |
 | `FFmpegPCMAudio` | Decodes the resolved audio stream and sends PCM audio to Discord. |
 | `tree.error` | Catches command failures and reports a friendly message. |
 | `.env` | Holds the Discord token and optional paths. |
@@ -129,7 +129,7 @@ sequenceDiagram
 ### Playback buttons
 
 Every now-playing message — from `/play`, automatic track changes,
-`/nowplaying`, or `/queue` — includes three buttons, so you do not need to type
+`/nowplaying`, or `/queue` — includes five buttons, so you do not need to type
 a command:
 
 | Button | Action |
@@ -137,6 +137,15 @@ a command:
 | **Previous** | Returns to the previously played track. The current track is queued next, so **Next** can return to it. |
 | **Pause / Resume** | Toggles pause and resume. The label and icon update to match the current state. |
 | **Next** | Skips to the next queued track. |
+| **Stop** | Stops playback and clears the queue and history, but keeps the bot in the voice channel. Use `/disconnect` to leave. |
+| **Loop** | Cycles the mode on each click: **Loop: All** (replays the whole playlist) → **Loop: One** (repeats the current song) → **Loop** (off). |
+
+**Stop** and **Loop** stay greyed out (disabled) whenever nothing is playing,
+and become active again as soon as a track starts. Paused playback still counts
+as active.
+
+**Next** and **Previous** always override **Loop: One** for that one
+transition, so you can skip out of a looping song.
 
 You must be in the same voice channel as the bot to use the buttons. Each
 now-playing message keeps its buttons active for up to 24 hours; buttons on
@@ -331,7 +340,8 @@ Discord Developer Portal. Enable it there, or set `AUTO_PLAY_LINKS=0`.
   subject to YouTube restrictions, age gates, and region locks.
 - Playlists are capped at **200 tracks** per request.
 - A `watch?...&list=...` link plays the single video, not the whole playlist.
-- There is currently no volume, seek, or loop command.
+- There is currently no volume or seek command.
+- Stop and Loop are available through the message buttons only (no slash command).
 - Each guild has one queue/player.
 - Playback history keeps the last 50 tracks per session.
 - Buttons on messages from before a bot restart stop working.
@@ -358,7 +368,8 @@ The maintained bot is `Jigglypuff/Venom_bot.py`.
 - Plays YouTube / YouTube Music **videos, playlists, and albums**, or a song
   name search.
 - Per-guild queue with automatic advancement.
-- **Previous / Pause-Play / Next** buttons on every now-playing message.
+- **Previous / Pause-Play / Next / Stop / Loop** buttons on every now-playing message.
+- Loop the current song or the entire playlist from the buttons.
 - `/queue`, `/nowplaying`, `/pause`, `/resume`, and `/skip`.
 - A **Play YouTube link** message command.
 - Optional auto-play for posted links.
